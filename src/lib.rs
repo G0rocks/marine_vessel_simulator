@@ -1674,6 +1674,8 @@ pub fn save_sim_settings_to_file(file_path: &str, sim: Simulation) -> Result<(),
 /// Note: If not ocean current data is retrieved, the current is assumed to be flowing at zero meters per second
 /// Note: If no degree_segment_size is given, defaults to 5°. If a segment size is given it must be so that 180° is divisible by the segment size
 /// Note: If no wind_speed_segment_size is given, defaults to 1 m/s. If a segment size is given it must be so that 40 m/s is divisible by the segment size. Will always use m/s and not knots.
+/// Returns `InvalidInput` without writing any CSV files if the log is empty
+/// or all entries lack velocity or heading.
 /// Note: As of 2026-02-06 OpenCPN polar plugin only accepts values in degree increments of 5° and column increments of 2 (no unit). In order to generate a polar speed plot csv file which can be opened by this plugin the same constraints are put on the input degree and wind speed segment sizes, that is that they must be divisible by 5° and 2 m/s. Follow this issue for updates: <https://github.com/G0rocks/marine_vessel_simulator/issues/56>
 pub fn make_polar_speed_plot_csv(ship_log: Vec<ShipLogEntry>, simulation: &Simulation, file_path: &str, true_if_knots_false_if_meters_per_second: bool, degree_segment_size: Option<f64>, wind_speed_segment_size: Option<f64>) -> Result<Vec<Vec<f64>>, io::Error> {
     // Add ".csv" to the end of the file path if it is not there already
@@ -1855,6 +1857,16 @@ pub fn make_polar_speed_plot_csv(ship_log: Vec<ShipLogEntry>, simulation: &Simul
             }   // End if
         }   // End if
     }   // End for loop
+
+    if polar_plot_data_vector.is_empty() {
+        if let Some(bar) = &simulation.progress_bar {
+            bar.abandon();
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "No usable ship log data: a polar plot requires both velocity and heading",
+        ));
+    }
 
     // Make mutable standardized polar plot data vector (based off of opencpn polar plot csv files but with wind in m/s). Include option for having None for unknown values
     // Column 0 is the angle of the apparent wind in degrees
@@ -2226,7 +2238,9 @@ pub fn make_polar_speed_plot_csv(ship_log: Vec<ShipLogEntry>, simulation: &Simul
     writer_source_data.flush()?;
 
     // Finish progress bar
-    simulation.progress_bar.as_ref().unwrap().finish();
+    if let Some(bar) = &simulation.progress_bar {
+        bar.finish();
+    }
 
     // Return data vector
     return Ok(polar_plot_data_vector);
@@ -2709,6 +2723,43 @@ pub fn get_k(source_data_path: &str, vmax: f64) -> Result<(f64, f64), io::Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_usable_polar_data_leaves_outputs_unchanged() {
+        let simulation = Simulation::new(
+            SimMethod::ConstVelocity, vec![], time::Duration::seconds(1), 1, None, None,
+        );
+        let point = geo::Point::new(0.0, 0.0);
+        let skipped = ShipLogEntry {
+            timestamp: time::UtcDateTime::UNIX_EPOCH,
+            coordinates_initial: point,
+            coordinates_current: point,
+            coordinates_final: point,
+            cargo_on_board: None,
+            velocity: None,
+            course: None,
+            heading: None,
+            track_angle: None,
+            true_bearing: None,
+            draft: None,
+            navigation_status: None,
+        };
+        let root = std::env::temp_dir().join(format!("polar-empty-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let existing = root.join("polar_mean.csv");
+        std::fs::write(&existing, "original").unwrap();
+        for log in [vec![], vec![skipped]] {
+            let err = make_polar_speed_plot_csv(
+                log, &simulation, root.join("polar.csv").to_str().unwrap(), false, Some(5.0), Some(2.0),
+            ).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("No usable ship log data"));
+            assert_eq!(std::fs::read_to_string(&existing).unwrap(), "original");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        }
+        std::fs::remove_file(existing).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     // Test get_min_point_to_great_circle_dist function
     #[test]
